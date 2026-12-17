@@ -1,0 +1,62 @@
+name: Publish signed SideLight APK
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-apk-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the release APK and signing certificate
+        id: verify
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(SideLight-*.apk)
+          [[ "${#files[@]}" == 1 ]]
+          file="${files[0]}"
+          [[ "$file" =~ ^SideLight-([1-9][0-9]*)\.apk$ ]]
+          code="${BASH_REMATCH[1]}"
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum --check SHA256SUMS
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          tools="$sdk/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" "build-tools;35.0.0"
+          fi
+          certs="$("$tools/apksigner" verify --verbose --print-certs "$file")"
+          cert="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$certs")"
+          [[ "$cert" == '90ad60117a157c18c09efbc735b6e00f61e6375a3794f0da71e3ac1fca7ec1a5' ]]
+          [[ "$(grep -c '^Signer #[0-9]\+ certificate SHA-256 digest:' <<< "$certs")" == 1 ]]
+          badging="$("$tools/aapt" dump badging "$file")"
+          grep -Fq "package: name='uk.co.sidelight.tv' versionCode='$code' versionName='${tag#v}'" <<< "$badging"
+          echo "apk=$file" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: Publish immutable versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.verify.outputs.apk }}
+          CODE: ${{ steps.verify.outputs.code }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::This release already exists. Verify it rather than replacing it."
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "SideLight ${tag#v}" --notes "Official signed Android TV APK, build $CODE." "$APK" SHA256SUMS
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
